@@ -1,6 +1,6 @@
 """Draw a snake that eats the GitHub contribution graph, without leaving it.
 
-Route: the snake eats every green square. Each day (seeded by the date) it tries a
+Route: the snake eats every green square. Each hour (seeded by the date and hour) it tries a
 few random starting squares; for each it plans the order to eat things in (nearest
 first, rescuing squares about to be cut off) and then tidies that order so nothing is
 left behind for a long trip later. It keeps the plan with the least walking over
@@ -52,7 +52,7 @@ LOSS_PER_EMPTY = 0.09
 THIN, RANGE = 0.6, 0.65
 
 # Route
-CANDIDATES = 8             # random starts tried per day; the tidiest plan wins
+CANDIDATES = 8             # random starts tried per run; the tidiest plan wins
 MAX_WAVE = 0.65            # reject plans whose eat order tracks the week this closely
 
 LEVELS = {"NONE": 0, "FIRST_QUARTILE": 1, "SECOND_QUARTILE": 2, "THIRD_QUARTILE": 3, "FOURTH_QUARTILE": 4}
@@ -333,7 +333,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--user", required=True)
     ap.add_argument("--out", default="dist")
-    ap.add_argument("--seed", help="route seed (default: today's date, so the route changes daily)")
+    ap.add_argument("--seed", help="route seed (default: the current date and hour in UTC, so the route changes hourly)")
     args = ap.parse_args()
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -341,7 +341,7 @@ def main():
 
     grid = fetch_grid(args.user, token)
     weeks = max(w for w, _ in grid) + 1
-    path = hunt(grid, seed=args.seed or datetime.date.today().isoformat())
+    path = hunt(grid, seed=args.seed or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H"))
     assert all(pos in grid for pos in path), "path left the board"
     assert all(manhattan(a, b) == 1 for a, b in zip(path, path[1:])), "path jumped"
     assert {p for p, level in grid.items() if level} <= set(path), "left squares uneaten"
