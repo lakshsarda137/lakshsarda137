@@ -12,8 +12,10 @@ lag). It gets fatter as it eats and slimmer as it crosses
 squares with nothing to eat; each body segment keeps the weight the head had at that
 spot, so meals travel down the body as a bulge.
 
-Finale: the snake shrinks away where it stopped and a ripple spreads out from that
-spot. Eaten squares pop back with a little overshoot; the rest bounce as it passes.
+Finale: the snake shrinks away where it stopped, then the eaten squares fall back in
+from the top edge. Columns start one after another, outward from the column the snake
+stopped in, and each column fills from the bottom up. A square flattens briefly when it
+lands, darker squares more. Empty squares never move.
 
 Writes snake.svg (light) and snake-dark.svg (dark). Standard library only.
 
@@ -35,9 +37,17 @@ CELL = 12                  # square size
 STEP_MS = 120              # one move, constant
 FADE_IN_MS = 400           # snake fades in at the start of the loop
 SHRINK_MS = 300            # snake shrinks away at the end
-WAVE_MS_PER_CELL = 22      # ripple speed (per square of distance)
-POP_MS = 420               # one square's pop / bounce
 REST_MS = 1200             # full graph on screen before the next loop
+
+# Refill: eaten squares fall back in from the top edge.
+COLUMN_MS = 26             # each column starts this long after the column beside it
+ROW_GAP_MS = 90            # gap between two squares dropped into the same column
+GRAVITY = 0.0016           # fall acceleration, px per ms squared (bottom row takes ~375ms)
+SQUASH_MS = 260            # a landed square flattens, rebounds and settles in this time
+SQUASH = 0.08              # how much the lightest green flattens (fraction of its height)
+SQUASH_PER_LEVEL = 0.045   # extra flattening per level, so darker squares land heavier
+# Constant acceleration from rest is exactly this curve, so two keyframes draw a true fall.
+FALL_EASING = "cubic-bezier(.3333,0,.6667,.3333)"
 
 # Body
 SEGMENTS = [1.0, 0.93, 0.86, 0.79, 0.71]   # head-to-tail taper
@@ -250,20 +260,37 @@ def render(grid, weeks, path, theme):
     times = timeline(path, extra=0)   # shrink starts the moment the head stops; body slurps in
     end = times[-1]
     origin = path[-1]
-    wave_start = end + SHRINK_MS // 2
+    refill_start = end + SHRINK_MS // 2
 
-    def ripple_at(pos):
-        return wave_start + round(math.dist(pos, origin) * WAVE_MS_PER_CELL)
+    eaten_at = {}
+    for t, pos in enumerate(path):
+        if grid.get(pos):
+            eaten_at.setdefault(pos, times[t])
 
-    total = max(ripple_at(c) for c in grid) + POP_MS + REST_MS
+    # Refill plan: {square: (time it appears at the top edge, time it lands)}. In each
+    # column the lowest square drops first and the others follow ROW_GAP_MS apart. They
+    # all start from the same height under the same gravity, so one never overtakes another.
+    columns = {}
+    for w, d in eaten_at:
+        columns.setdefault(w, []).append(d)
+    fall = {}
+    for w, days in columns.items():
+        column_start = refill_start + abs(w - origin[0]) * COLUMN_MS
+        for k, d in enumerate(sorted(days, reverse=True)):
+            drop = column_start + k * ROW_GAP_MS
+            fall[(w, d)] = (drop, drop + round(math.sqrt(2 * (d + 1) * PITCH / GRAVITY)))
+
+    total = max((land for _, land in fall.values()), default=refill_start) + SQUASH_MS + REST_MS
     P = lambda ms: pct(ms, total)  # noqa: E731
     ox, oy = origin[0] * PITCH + PITCH / 2, origin[1] * PITCH + PITCH / 2
 
     css = [
         f":root{{--ce:{theme['empty']};--cs:{theme['snake']};--cb:{theme['border']};"
         + "".join(f"--c{i + 1}:{c};" for i, c in enumerate(theme["levels"])) + "}",
-        f".c{{fill:var(--ce);stroke:var(--cb);stroke-width:1px;transform-box:fill-box;"
-        f"transform-origin:center;animation:none {total}ms linear infinite}}",
+        # .c is a grey slot and never moves. .f is a green square drawn over its slot.
+        ".c{fill:var(--ce);stroke:var(--cb);stroke-width:1px}",
+        "".join(f".l{i + 1}{{fill:var(--c{i + 1})}}" for i in range(len(theme["levels"]))),
+        f".f{{transform-box:fill-box;transform-origin:50% 100%;animation:none {total}ms linear infinite}}",
         f".s{{fill:var(--cs);transform-box:fill-box;transform-origin:center;"
         f"animation:none {total}ms linear infinite}}",
         # Whole snake: fade in at the start, shrink into its last square at the end.
@@ -272,36 +299,36 @@ def render(grid, weeks, path, theme):
         f"{P(end + SHRINK_MS)},100%{{opacity:0;transform:scale(0)}}}}",
     ]
 
-    eaten_at = {}
-    for t, pos in enumerate(path):
-        if grid.get(pos):
-            eaten_at.setdefault(pos, times[t])
-
-    rects = []
+    slots, squares = [], []
     for (w, d), level in sorted(grid.items()):
-        x, y = w * PITCH + 2, d * PITCH + 2
-        r = ripple_at((w, d))
+        box = f'x="{w * PITCH + 2}" y="{d * PITCH + 2}" width="{CELL}" height="{CELL}" rx="2"'
+        slots.append(f'<rect class="c" {box}/>')
+        if not level:
+            continue
+        if (w, d) not in fall:                    # green but never eaten: leave it in place
+            squares.append(f'<rect class="c l{level}" {box}/>')
+            continue
+        # Shown -> eaten (hidden, so the grey slot shows) -> moved above the top edge while
+        # hidden -> falls to its slot -> flattens against the bottom edge, rebounds, settles.
+        # Every keyframe sets the whole transform, so nothing drifts between keyframes.
         name = f"e{w}_{d}"
-        if (w, d) in eaten_at:
-            # Full colour -> eaten (grey) -> when the ripple arrives: dip, then pop back
-            # in colour with an overshoot. Every keyframe sets transform explicitly so the
-            # browser never interpolates a size change across the whole loop.
-            at = eaten_at[(w, d)]
-            css.append(
-                f"@keyframes {name}{{0%,{P(at)}{{fill:var(--c{level});transform:scale(1)}}"
-                f"{P(at + 1)},{P(r)}{{fill:var(--ce);transform:scale(1)}}"
-                f"{P(r + POP_MS * .2)}{{fill:var(--ce);transform:scale(.6)}}"
-                f"{P(r + POP_MS * .55)}{{fill:var(--c{level});transform:scale(1.3)}}"
-                f"{P(r + POP_MS)},100%{{fill:var(--c{level});transform:scale(1)}}}}")
-            base = f"fill:var(--c{level});"
-        else:
-            # Empty squares just bounce as the ripple passes.
-            css.append(
-                f"@keyframes {name}{{0%,{P(r)}{{transform:scale(1)}}"
-                f"{P(r + POP_MS * .4)}{{transform:scale(1.22)}}{P(r + POP_MS)},100%{{transform:scale(1)}}}}")
-            base = f"fill:var(--c{level});" if level else ""
-        css.append(f".{name}{{{base}animation-name:{name}}}")
-        rects.append(f'<rect class="c {name}" x="{x}" y="{y}" width="{CELL}" height="{CELL}" rx="2"/>')
+        at, (drop, land) = eaten_at[(w, d)], fall[(w, d)]
+        up = f"translateY(-{(d + 1) * PITCH}px) scale(1)"
+        a = SQUASH + SQUASH_PER_LEVEL * level
+        flat = f"translateY(0) scale({1 + a:.3g},{1 - a:.3g})"
+        tall = f"translateY(0) scale({1 - a * .35:.3g},{1 + a * .35:.3g})"
+        css.append(
+            f"@keyframes {name}{{0%,{P(at)}{{opacity:1;transform:translateY(0) scale(1)}}"
+            f"{P(at + 1)}{{opacity:0;transform:translateY(0) scale(1)}}"
+            f"{P(drop - 1)}{{opacity:0;transform:{up}}}"
+            f"{P(drop)}{{opacity:1;transform:{up};animation-timing-function:{FALL_EASING}}}"
+            f"{P(land)}{{opacity:1;transform:translateY(0) scale(1)}}"
+            f"{P(land + SQUASH_MS * .23)}{{opacity:1;transform:{flat}}}"
+            f"{P(land + SQUASH_MS * .58)}{{opacity:1;transform:{tall}}}"
+            f"{P(land + SQUASH_MS)},100%{{opacity:1;transform:translateY(0) scale(1)}}}}"
+            f".{name}{{animation-name:{name}}}")
+        squares.append(f'<rect class="c f l{level} {name}" {box}/>')
+    rects = slots + squares
 
     # Snake: segment i trails the head by i moves and keeps the weight the head had there.
     weight = weights(grid, path)
